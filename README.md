@@ -1,15 +1,35 @@
 # Atlas
 
-Run `atlas` from any directory. To install the launcher, run this once
-from the Atlas checkout:
+```text
+   ___  ________   ___   ____
+  / _ |/_  __/ /  / _ | / __/
+ / __ | / / / /__/ __ |_\ \
+/_/ |_|/_/ /____/_/ |_/___/
+```
+
+Atlas is a terminal AI assistant with streaming replies, persistent conversation
+history, and in-chat approval for terminal commands.
+
+## Getting started
+
+Set these variables in a `.env` file at the root of the checkout.
+
+```dotenv
+AZURE_OPENAI_BASE_URL=
+AZURE_OPENAI_API_KEY=
+AZURE_OPENAI_DEPLOYMENT=
+```
+
+With Python 3.10 or newer and `uv` installed, set up the launcher once from
+the Atlas checkout.
 
 ```sh
 mkdir -p ~/.local/bin
 ln -s "$PWD/scripts/atlas" ~/.local/bin/atlas
 ```
 
-Keep `~/.local/bin` on your `PATH` and your Azure settings in the checkout’s
-`.env`. The launcher also picks up `config.yaml` from the checkout. Type
+Keep `~/.local/bin` on your `PATH`, then run `atlas` from any directory.
+The launcher loads `.env` and the optional `config.yaml` from the checkout. Type
 `/quit` to exit. Use `clear` or `/clear` to clear the visible transcript immediately.
 The cleared view persists across restarts. Atlas keeps the saved chat and uses
 it as conversation context.
@@ -17,7 +37,8 @@ it as conversation context.
 ## Sidebar clock and weather
 
 The clock uses your system time zone and updates every second. To enable
-weather, add your latitude and longitude to `config.yaml` in the Atlas checkout. These example coordinates are for Berlin.
+weather, add your latitude and longitude to `config.yaml` in the Atlas checkout.
+These example coordinates are for Berlin.
 
 ```yaml
 weather:
