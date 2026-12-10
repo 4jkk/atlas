@@ -12,13 +12,18 @@ history, and in-chat approval for terminal commands.
 
 ## Getting started
 
-Set these variables in a `.env` file at the root of the checkout.
+Use any OpenAI-compatible chat-completions endpoint. Set the base URL and
+model ID from your service in a `.env` file at the root of the checkout,
+or export the variables in your shell. Leave the key blank for a server
+that accepts unauthenticated requests.
 
 ```dotenv
-AZURE_OPENAI_BASE_URL=
-AZURE_OPENAI_API_KEY=
-AZURE_OPENAI_DEPLOYMENT=
+ATLAS_BASE_URL=http://localhost:8000/v1
+ATLAS_MODEL=your-model-id
+ATLAS_API_KEY=
 ```
+
+Set `ATLAS_PROVIDER` if you want a custom provider name in the sidebar.
 
 With Python 3.10 or newer and `uv` installed, set up the launcher once from
 the Atlas checkout.
@@ -33,6 +38,15 @@ The launcher loads `.env` and the optional `config.yaml` from the checkout. Type
 `/quit` to exit. Use `clear` or `/clear` to clear the visible transcript immediately.
 The cleared view persists across restarts. Atlas keeps the saved chat and uses
 it as conversation context.
+
+## Image input
+
+Use a vision-capable model. Drag an image onto the input field if your terminal
+pastes the dropped file’s path, or enter `/image /path/to/screenshot.png`.
+Paths can contain spaces. Then type your question and press Enter. Atlas
+sends the image with that message and saves only the attachment name in the
+transcript. Use `/detach` to remove the queued image before sending.
+PNG, JPEG, and WebP images up to 10 MiB are supported.
 
 ## Sidebar clock and weather
 
@@ -58,7 +72,7 @@ Terminal commands require approval. Use the arrow keys and Enter to choose
 The model receives the output of approved commands.
 
 Run Python examples with `uv run python` from the repository root. Use
-`uv run --env-file .env` for examples that call your Azure deployment.
+`uv run --env-file .env` for examples that use your model endpoint. Omit `--env-file .env` if you exported the settings.
 
 ## Tool examples
 
@@ -114,11 +128,10 @@ list with `configured_tools(config, confirm)` and pass it to
 the action and return true only when you explicitly approve. An optional
 `PersonalStore` and browser session register their respective tools.
 
-Try a one-shot Azure run:
+Try a single request using the configured model.
 
 ~~~bash
 uv run --env-file .env -- python -c '
-import os
 from atlas.agent import run_agent
 from atlas.config import load_config
 from atlas.model import ChatModel
@@ -127,7 +140,7 @@ from atlas.tools.registry import configured_tools
 def confirm(action):
     return input(f"{action} [y/N] ").strip().lower() == "y"
 
-model = ChatModel("azure", os.environ["AZURE_OPENAI_DEPLOYMENT"])
+model = ChatModel.from_env()
 tools = configured_tools(load_config(), confirm)
 print(run_agent(model, "Use calculate to evaluate 2 * (3 + 4).", tools))
 '

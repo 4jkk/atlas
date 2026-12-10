@@ -15,11 +15,7 @@ TOOL_DISPLAY_NAMES = {
 
 def build_system_prompt(model, tool_names, *, persistent_history=False):
     provider = getattr(model, "provider", None)
-    provider_name = {
-        "azure": "Azure OpenAI",
-        "openai": "OpenAI",
-        "llama.cpp": "llama.cpp",
-    }.get(provider, provider or "unknown")
+    provider_name = getattr(model, "provider_name", None) or provider or "unknown"
     model_field = {
         "azure": "deployment_alias",
         "llama.cpp": "server_model_identifier",

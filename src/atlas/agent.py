@@ -39,7 +39,7 @@ class Tool:
 
 def run_agent(
     model, question, tools, *, on_text=None, on_tool_round=None,
-    history=(), summary="", completed_turn=None, persistent_history=False,
+    history=(), summary="", completed_turn=None, persistent_history=False, image=None,
 ):
     registry = {tool.name: tool for tool in tools}
     schemas = [tool.schema() for tool in registry.values()]
@@ -54,7 +54,15 @@ def run_agent(
         })
     messages.extend(history)
     turn_start = len(messages)
-    messages.append({"role": "user", "content": question})
+    saved_prompt = question
+    content = question
+    if image is not None:
+        saved_prompt = f"{question}\n[Image attached: {image.name}]"
+        content = [
+            {"type": "text", "text": question},
+            {"type": "image_url", "image_url": {"url": image.url}},
+        ]
+    messages.append({"role": "user", "content": content})
     for _ in range(6):
         if on_text is None:
             reply = model.reply(messages, tools=schemas)
@@ -86,5 +94,6 @@ def run_agent(
 
     if completed_turn is not None:
         messages.append({"role": "assistant", "content": answer})
-        completed_turn.extend(messages[turn_start:])
+        completed_turn.append({"role": "user", "content": saved_prompt})
+        completed_turn.extend(messages[turn_start + 1:])
     return answer

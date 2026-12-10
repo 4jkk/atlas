@@ -3,4 +3,7 @@ set -eu
 
 atlas_root=$(dirname "$(dirname "$(realpath "$0")")")
 cd "$atlas_root"
-exec uv run --env-file .env -- atlas "$@"
+if [ -f .env ]; then
+    exec uv run --env-file .env -- atlas "$@"
+fi
+exec uv run -- atlas "$@"

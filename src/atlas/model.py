@@ -1,7 +1,7 @@
 import os
 from collections.abc import Callable
 
-from openai import OpenAI
+from openai import OpenAI, omit
 from openai.types.chat import (
     ChatCompletionMessage,
     ChatCompletionMessageParam,
@@ -15,11 +15,41 @@ def required_env(name: str) -> str:
     return value
 
 class ChatModel:
-    def __init__(self, provider:str, model:str) -> None:
+    @classmethod
+    def from_env(cls):
+        if any(name in os.environ for name in (
+            "ATLAS_BASE_URL", "ATLAS_MODEL", "ATLAS_API_KEY", "ATLAS_PROVIDER",
+        )):
+            return cls(
+                "compatible", required_env("ATLAS_MODEL"),
+                base_url=required_env("ATLAS_BASE_URL"),
+                api_key=os.getenv("ATLAS_API_KEY") or None,
+                provider_name=os.getenv("ATLAS_PROVIDER") or "OpenAI-compatible",
+            )
+        if os.getenv("AZURE_OPENAI_DEPLOYMENT"):
+            return cls("azure", required_env("AZURE_OPENAI_DEPLOYMENT"))
+        raise ValueError("Set ATLAS_BASE_URL and ATLAS_MODEL in your environment or .env.")
+
+    def __init__(
+        self, provider: str, model: str, *, base_url: str | None = None,
+        api_key: str | None = None, provider_name: str | None = None,
+    ) -> None:
         self.provider = provider
         self.model = model
 
-        if provider == "llama.cpp":
+        self.provider_name = provider_name or {
+            "azure": "Azure OpenAI",
+            "openai": "OpenAI",
+            "compatible": "OpenAI-compatible",
+        }.get(provider, provider)
+        self.request_headers = {}
+        if provider == "compatible":
+            if not base_url:
+                raise ValueError("Set ATLAS_BASE_URL to use this provider.")
+            if api_key is None:
+                api_key = "unused"
+                self.request_headers["Authorization"] = omit
+        elif provider == "llama.cpp":
             base_url = os.getenv(
                 "LLAMA_CPP_BASE_URL", "http://127.0.0.1:8080/v1"
             )
@@ -46,10 +76,12 @@ class ChatModel:
         request = self.client.chat.completions
         if tools:
             response = request.create(
-                model=self.model, messages=messages, tools=tools
+                model=self.model, messages=messages, tools=tools, extra_headers=self.request_headers,
             )
         else:
-            response = request.create(model=self.model, messages=messages)
+            response = request.create(
+                model=self.model, messages=messages, extra_headers=self.request_headers,
+            )
         return response.choices[0].message
 
 
@@ -64,7 +96,7 @@ class ChatModel:
         calls = {}
 
         with self.client.chat.completions.create(
-            model=self.model, messages=messages, stream=True, **options,
+            model=self.model, messages=messages, stream=True, extra_headers=self.request_headers, **options,
         ) as stream:
             for chunk in stream:
                 for choice in chunk.choices:

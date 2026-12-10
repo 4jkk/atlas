@@ -1,4 +1,3 @@
-import os
 import re
 import sqlite3
 from asyncio import to_thread
@@ -19,6 +18,7 @@ from textual.color import Color
 from textual.content import Content
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.geometry import Region
+from textual.message import Message
 from textual.selection import Selection
 from textual.strip import Strip
 from textual.style import Style as VisualStyle
@@ -29,6 +29,7 @@ from textual.widgets.option_list import Option
 from atlas.agent import run_agent
 from atlas.config import WeatherLocation, load_config
 from atlas.history import Conversation
+from atlas.images import ImageAttachment, load_image, pasted_image_path
 from atlas.model import ChatModel
 from atlas.tools.registry import configured_tools
 from atlas.weather import current_weather
@@ -242,6 +243,22 @@ class DeploymentSidebar(VerticalScroll):
         banner.update(Text(artwork, style="bold", no_wrap=True, overflow="crop"))
 
 
+class ComposerInput(Input):
+    class ImageDropped(Message):
+        def __init__(self, path: Path) -> None:
+            super().__init__()
+            self.path = path
+
+    def on_paste(self, event: events.Paste) -> None:
+        if self.disabled:
+            return
+        path = pasted_image_path(event.text)
+        if path is not None:
+            event.prevent_default()
+            event.stop()
+            self.post_message(self.ImageDropped(path))
+
+
 class AtlasApp(App, inherit_bindings=False):
     TITLE = "Atlas"
     CSS = """
@@ -279,6 +296,7 @@ class AtlasApp(App, inherit_bindings=False):
         self.pending = ""
         self.dirty = False
         self.reply_timer = None
+        self.attached_image = None
 
     def compose(self) -> ComposeResult:
         with Horizontal():
@@ -290,11 +308,11 @@ class AtlasApp(App, inherit_bindings=False):
                         if elapsed is not None:
                             yield self.elapsed_label(elapsed)
                 with Vertical(id="composer"):
-                    yield Input(placeholder=MESSAGE_PLACEHOLDER, select_on_focus=False)
+                    yield ComposerInput(placeholder=MESSAGE_PLACEHOLDER, select_on_focus=False)
             with DeploymentSidebar(self.weather_location):
                 yield Static(Text("ATLAS", style="bold"), id="banner", markup=False)
                 yield Static(
-                    Text("Azure OpenAI", style="bold #80c7bf", overflow="fold"),
+                    Text(self.model.provider_name, style="bold #80c7bf", overflow="fold"),
                     classes="detail", markup=False,
                 )
                 yield Static(
@@ -336,16 +354,45 @@ class AtlasApp(App, inherit_bindings=False):
         if message in {"/clear", "clear"}:
             await self.clear_transcript()
             return
+        if message == "/detach":
+            self.attached_image = None
+            event.input.placeholder = MESSAGE_PLACEHOLDER
+            return
+        command, _, path = message.partition(" ")
+        if command == "/image":
+            await self.attach_image(path.strip())
+            return
+        image = self.attached_image
+        self.attached_image = None
+        prompt = f"{message}\n[Image attached: {image.name}]" if image else message
         event.input.disabled = True
         event.input.placeholder = "Atlas is working…"
         transcript = self.query_one("#transcript", VerticalScroll)
         self.response = MessageBox(Text("Working…"))
         self.reply_timer = self.elapsed_label(0)
-        transcript.mount(MessageBox(Text(message), prompt=True), self.response, self.reply_timer)
+        transcript.mount(MessageBox(Text(prompt), prompt=True), self.response, self.reply_timer)
         transcript.anchor()
         self.started = monotonic()
         self.refresh_turn()
-        self.ask_agent(message, self.started)
+        self.ask_agent(message, self.started, image)
+
+    @on(ComposerInput.ImageDropped)
+    async def on_image_dropped(self, event: ComposerInput.ImageDropped) -> None:
+        if self.started is None:
+            await self.attach_image(str(event.path))
+
+    async def attach_image(self, name: str) -> None:
+        transcript = self.query_one("#transcript", VerticalScroll)
+        try:
+            if not name:
+                raise ValueError("Usage: /image <path>")
+            self.attached_image = await to_thread(load_image, Path(name))
+        except (OSError, ValueError, RuntimeError) as exc:
+            await transcript.mount(Static(Text(str(exc)), markup=False))
+            transcript.scroll_end(animate=False, immediate=True)
+            return
+        self.query_one(Input).placeholder = f"Image attached: {self.attached_image.name}"
+
 
     def confirm_tool(self, action: str) -> bool:
         decision: Future[bool] = Future()
@@ -368,15 +415,18 @@ class AtlasApp(App, inherit_bindings=False):
         self.transcript.clear()
         self.response = None
         self.reply_timer = None
+        self.attached_image = None
         self.screen.clear_selection()
         await transcript.remove_children()
         if warning:
             await transcript.mount(Static(Text(warning), markup=False))
         transcript.scroll_home(animate=False, immediate=True)
-        self.query_one(Input).focus()
+        entry = self.query_one(Input)
+        entry.placeholder = MESSAGE_PLACEHOLDER
+        entry.focus()
 
     @work(thread=True)
-    def ask_agent(self, message: str, started: float) -> None:
+    def ask_agent(self, message: str, started: float, image: ImageAttachment | None) -> None:
         warning = None
         turn = []
         try:
@@ -386,12 +436,16 @@ class AtlasApp(App, inherit_bindings=False):
             answer = run_agent(
                 self.model, message, self.tools,
                 history=history, summary=summary, completed_turn=turn,
-                persistent_history=self.conversation is not None,
+                persistent_history=self.conversation is not None, image=image,
                 on_text=lambda text: self.call_from_thread(self.receive_text, text),
                 on_tool_round=lambda: self.call_from_thread(self.receive_text, None),
             )
         except Exception as exc:
-            self.call_from_thread(self.finish_turn, f"Error: {exc}", False, monotonic() - started)
+            error = (
+                "Could not analyze the image. Check that your configured model accepts image input."
+                if image else f"Error: {exc}"
+            )
+            self.call_from_thread(self.finish_turn, error, False, monotonic() - started)
         else:
             elapsed = monotonic() - started
             if self.conversation:
@@ -429,12 +483,8 @@ class AtlasApp(App, inherit_bindings=False):
 
 
 def main() -> None:
-    deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT")
-    if not deployment:
-        raise SystemExit("Set AZURE_OPENAI_DEPLOYMENT in .env.")
-
     try:
-        model = ChatModel("azure", deployment)
+        model = ChatModel.from_env()
         config = load_config()
         conversation = Conversation(Path.home() / ".atlas" / "history.sqlite3")
         app = AtlasApp(model, [], conversation, config=config)

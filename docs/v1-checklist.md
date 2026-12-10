@@ -9,7 +9,7 @@
 
 ## Before release
 
-- [ ] Verify a clean installation and first launch using the documented Azure settings and weather configuration.
+- [ ] Verify a clean installation and first launch using the documented model endpoint settings and weather configuration.
 - [ ] Run a live chat smoke test for streaming, Markdown, model identity, and provider errors.
 - [ ] Exercise search, time, calculator, and shell confirmation flows, including approval and cancellation.
 - [ ] Verify history across restart, long-chat summaries, and behavior when storage is unavailable.
