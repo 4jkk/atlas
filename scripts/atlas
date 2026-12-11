@@ -3,10 +3,12 @@ set -eu
 
 atlas_root=$(dirname "$(dirname "$(realpath "$0")")")
 cd "$atlas_root"
+set -- -- atlas "$@"
 if [ "${ATLAS_GMAIL_ENABLED:-}" = 1 ]; then
-    set -- --extra gmail -- atlas "$@"
-else
-    set -- -- atlas "$@"
+    set -- --extra gmail "$@"
+fi
+if [ "${ATLAS_BROWSER_ENABLED:-}" = 1 ]; then
+    set -- --extra browser "$@"
 fi
 if [ -f .env ]; then
     exec uv run --env-file .env "$@"

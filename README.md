@@ -132,6 +132,54 @@ The model receives the output of approved commands.
 Run Python examples with `uv run python` from the repository root. Use
 `uv run --env-file .env` for examples that use your model endpoint. Omit `--env-file .env` if you exported the settings.
 
+## Code review
+
+Set `terminal.workspace` in `config.yaml` to the checkout you want Atlas to
+inspect. Install `git` and `rg` (ripgrep) where the workspace tools run.
+Then ask Atlas in chat, for example, “Where is Google sign-in handled?” or
+“Review my staged and unstaged changes before I commit.”
+
+Atlas asks before sharing each directory listing, file read, search result,
+or Git inspection with your configured model. It can cite file paths and line
+numbers. These review tools read the workspace without editing it, and `/review`
+continues to open your personal briefing.
+
+## Skills
+
+Use `/skills` to list the skills shipped in the checkout, or run one with
+`/skill <name> [request]`. For example, `/skill code-review Focus on Calendar`
+loads the repository-review workflow. Natural-language requests such as
+“Review my staged changes” also select it.
+
+Each skill lives in its own `skills/<name>/SKILL.md` folder. Skills use the
+existing tools and approvals. Try `/skill inbox-triage`,
+`/skill calendar-agenda`, or `/skill meeting-prep Prepare me for my design sync`
+with your existing Google connection. These workflows and `daily-planning`
+keep the briefing out of saved chat history.
+
+For agent development, try `/skill agent-eval Design tests for /connect`
+or `/skill agent-observability Explain what to instrument in the model loop`.
+
+
+### Browser skills
+
+From the Atlas checkout, install Chromium and launch with browser support.
+
+```sh
+uv run --extra browser playwright install chromium
+ATLAS_BROWSER_ENABLED=1 atlas
+```
+
+Use `/skill browser-automation Find and order …` to open a separate visible
+Chromium window. Atlas shows browser actions for approval in the TUI. Before a
+purchase, check the item and total in the approval. Use the browser directly
+for sign-in and sensitive fields when Atlas hands off a step. The browser
+closes at the end of the request, and browser turns stay out of saved chat
+history.
+
+Use `/skill web-extraction Extract the prices from https://…` for read-only
+research on public pages.
+
 ## Tool examples
 
 ~~~python
