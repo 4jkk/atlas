@@ -39,12 +39,12 @@ class Tool:
 
 def run_agent(
     model, question, tools, *, on_text=None, on_tool_round=None,
-    history=(), summary="", completed_turn=None, persistent_history=False, image=None,
+    history=(), summary="", completed_turn=None, persistent_history=False, image=None, skill=None, tool_round_limit=6,
 ):
     registry = {tool.name: tool for tool in tools}
     schemas = [tool.schema() for tool in registry.values()]
     system_prompt = build_system_prompt(
-        model, registry, persistent_history=persistent_history,
+        model, registry, persistent_history=persistent_history, skill=skill,
     )
     messages = [{"role": "system", "content": system_prompt}]
     if summary:
@@ -63,7 +63,7 @@ def run_agent(
             {"type": "image_url", "image_url": {"url": image.url}},
         ]
     messages.append({"role": "user", "content": content})
-    for _ in range(6):
+    for _ in range(tool_round_limit):
         if on_text is None:
             reply = model.reply(messages, tools=schemas)
         else:

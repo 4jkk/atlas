@@ -3,6 +3,7 @@ import re
 import sqlite3
 from asyncio import Future as AsyncFuture, to_thread
 from concurrent.futures import Future
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
@@ -29,13 +30,15 @@ from textual.widgets.option_list import Option
 
 from atlas.agent import run_agent
 from atlas.config import load_config
-from atlas.briefing import build_briefing, run_scheduled, show_briefing
+from atlas.briefing import GOOGLE_SKILLS, build_briefing, run_briefing_skill, run_scheduled, show_briefing
 from atlas.calendar_review import run_calendar
 from atlas.gmail import MailError, google_connection
 from atlas.history import Conversation
 from atlas.images import ImageAttachment, load_image, pasted_image_path
 from atlas.model import ChatModel
-from atlas.tools.registry import configured_tools
+from atlas.skills import REVIEW_REQUEST, Skill, load_skills
+from atlas.tools.browser import browser_session
+from atlas.tools.registry import browser_tools, configured_tools
 
 
 MATH_OR_CODE = re.compile(
@@ -371,9 +374,13 @@ class AtlasApp(App, inherit_bindings=False):
     def __init__(self, model, tools, conversation=None, *, config=None) -> None:
         super().__init__()
         self.model = model
+        self.skills = load_skills()
         self.tools = tools if config is None else [
             tool for tool in configured_tools(config, self.confirm_tool)
-            if tool.name in {"search_web", "search_contacts", "current_time", "calculate", "run_command"}
+            if tool.name in {
+                "search_web", "search_contacts", "current_time", "calculate", "run_command",
+                "list_directory", "read_file", "search_workspace", "git_status", "git_diff",
+            }
         ]
         self.conversation = conversation
         self.transcript = conversation.transcript_with_timing() if conversation else []
@@ -438,13 +445,33 @@ class AtlasApp(App, inherit_bindings=False):
             event.input.disabled = True
             self.run_google_command(command)
             return
+        skill = None
+        if command in {"/skills", "/skill"}:
+            name, _, request = message.partition(" ")[2].strip().partition(" ")
+            skill = self.skills.get(name) if command == "/skill" else None
+            if skill is None:
+                lines = ["Available skills:" if self.skills else "No skills found."]
+                if command == "/skill" and name:
+                    lines.insert(0, f"Unknown skill: {name}")
+                lines.extend(f"/skill {item.name} — {item.description}" for item in self.skills.values())
+                transcript = self.query_one("#transcript", VerticalScroll)
+                await transcript.mount(Static(Text("\n".join(lines)), markup=False))
+                transcript.scroll_end(animate=False, immediate=True)
+                return
+            message = request.strip() or skill.description
+            if skill.name in GOOGLE_SKILLS:
+                event.input.disabled = True
+                self.run_google_command("/skill", skill=skill, request=message)
+                return
+        elif REVIEW_REQUEST.search(message):
+            skill = self.skills.get("code-review")
+
         if message == "/detach":
             self.attached_image = None
             event.input.placeholder = MESSAGE_PLACEHOLDER
             return
-        command, _, path = message.partition(" ")
         if command == "/image":
-            await self.attach_image(path.strip())
+            await self.attach_image(message.partition(" ")[2].strip())
             return
         image = self.attached_image
         self.attached_image = None
@@ -458,10 +485,10 @@ class AtlasApp(App, inherit_bindings=False):
         transcript.anchor()
         self.started = monotonic()
         self.refresh_turn()
-        self.ask_agent(message, self.started, image)
+        self.ask_agent(message, self.started, image, skill)
 
     @work
-    async def run_google_command(self, command: str) -> None:
+    async def run_google_command(self, command: str, *, skill: Skill | None = None, request: str = "") -> None:
         entry = self.query_one(Input)
         transcript = self.query_one("#transcript", VerticalScroll)
         result = MessageBox(Text("Working…"))
@@ -471,6 +498,8 @@ class AtlasApp(App, inherit_bindings=False):
             try:
                 if command == "/review":
                     message, _ = await to_thread(build_briefing, self.model)
+                elif skill is not None:
+                    message = await to_thread(run_briefing_skill, self.model, skill, request)
                 elif command == "/briefing":
                     message = await to_thread(show_briefing)
                 elif command in {"/today", "/tomorrow"}:
@@ -482,7 +511,7 @@ class AtlasApp(App, inherit_bindings=False):
                         await transcript.mount(MessageBox(Text(message)))
                         transcript.scroll_end(animate=False, immediate=True)
                     return
-                result.update(format_answer(message) if command in {"/review", "/today", "/tomorrow", "/briefing"} else Text(message))
+                result.update(format_answer(message))
             except MailError as exc:
                 if not result.is_attached:
                     await transcript.mount(result)
@@ -566,20 +595,28 @@ class AtlasApp(App, inherit_bindings=False):
         entry.focus()
 
     @work(thread=True)
-    def ask_agent(self, message: str, started: float, image: ImageAttachment | None) -> None:
+    def ask_agent(self, message: str, started: float, image: ImageAttachment | None, skill: Skill | None = None) -> None:
         warning = None
         turn = []
+        browser_skill = skill is not None and skill.name in {"browser-automation", "web-extraction"}
         try:
             previous_revision, history, summary = 0, (), ""
-            if self.conversation:
+            if self.conversation and not browser_skill:
                 previous_revision, history, summary, warning = self.conversation.context(self.model)
-            answer = run_agent(
-                self.model, message, self.tools,
-                history=history, summary=summary, completed_turn=turn,
-                persistent_history=self.conversation is not None, image=image,
-                on_text=lambda text: self.call_from_thread(self.receive_text, text),
-                on_tool_round=lambda: self.call_from_thread(self.receive_text, None),
-            )
+            session = browser_session(self.confirm_tool, headed=True) if browser_skill else nullcontext()
+            with session as browser:
+                tools = (
+                    browser_tools(browser, read_only=skill.name == "web-extraction")
+                    if browser_skill else self.tools
+                )
+                answer = run_agent(
+                    self.model, message, tools,
+                    history=history, summary=summary, completed_turn=None if browser_skill else turn,
+                    persistent_history=self.conversation is not None and not browser_skill,
+                    image=image, skill=skill, tool_round_limit=20 if browser_skill else 6,
+                    on_text=lambda text: self.call_from_thread(self.receive_text, text),
+                    on_tool_round=lambda: self.call_from_thread(self.receive_text, None),
+                )
         except Exception as exc:
             error = (
                 "Could not analyze the image. Check that your configured model accepts image input."
@@ -588,7 +625,7 @@ class AtlasApp(App, inherit_bindings=False):
             self.call_from_thread(self.finish_turn, error, False, monotonic() - started)
         else:
             elapsed = monotonic() - started
-            if self.conversation:
+            if self.conversation and not browser_skill:
                 try:
                     self.conversation.append(previous_revision, turn, elapsed=elapsed)
                 except (OSError, sqlite3.Error, RuntimeError) as exc:

@@ -14,11 +14,31 @@ def workspace_path(workspace, path):
     return target
 
 
-def read_file(path, *, workspace):
+def read_file(path, *, workspace, start_line=None, end_line=None):
     target = workspace_path(workspace, path)
     if not target.is_file():
         raise ValueError("Expected a regular file.")
     with target.open("rb") as stream:
+        if start_line is not None or end_line is not None:
+            first = 1 if start_line is None else start_line
+            last = first + 199 if end_line is None else end_line
+            if not 1 <= first <= last or last - first >= 200:
+                raise ValueError("Choose a positive line range of at most 200 lines.")
+            lines = []
+            size = 0
+            for number in range(1, last + 1):
+                line = stream.readline(MAX_BYTES + 1)
+                if not line:
+                    break
+                if len(line) > MAX_BYTES:
+                    raise ValueError("File contains a line that exceeds the read limit.")
+                if number >= first:
+                    size += len(line)
+                    if size > MAX_BYTES:
+                        raise ValueError("Selected lines exceed the read limit.")
+                    text = line.decode("utf-8").rstrip("\r\n")
+                    lines.append(f"{number}: {text}")
+            return "\n".join(lines)
         data = stream.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise ValueError("File exceeds the read limit.")

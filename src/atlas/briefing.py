@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from atlas.agent import run_agent
 from atlas.calendar_review import run_calendar
 from atlas.gmail import MailError, run_mail
 
@@ -27,6 +28,30 @@ def build_briefing(model):
             sections.append(result if name == "Calendar" else f"# Inbox review\n\n{result}")
             available = True
     return "\n\n".join(sections), available
+
+
+GOOGLE_SKILLS = {"calendar-agenda", "daily-planning", "inbox-triage", "meeting-prep"}
+
+
+def run_briefing_skill(model, skill, request):
+    if skill.name == "inbox-triage":
+        briefing = run_mail(model)
+    elif skill.name == "calendar-agenda":
+        sections = []
+        for tomorrow in (False, True):
+            try:
+                sections.append(run_calendar(tomorrow=tomorrow))
+            except MailError as exc:
+                label = "Tomorrow" if tomorrow else "Today"
+                sections.append(f"## {label} unavailable\n\n{exc}")
+        briefing = "\n\n".join(sections)
+    else:
+        briefing, available = build_briefing(model)
+        if not available:
+            return briefing
+    return run_agent(
+        model, f"{request}\n\nBriefing data:\n{briefing}", [], skill=skill,
+    )
 
 
 def read_state(path):
