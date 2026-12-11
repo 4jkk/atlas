@@ -28,6 +28,7 @@ from textual.widgets.option_list import Option
 
 from atlas.agent import run_agent
 from atlas.config import WeatherLocation, load_config
+from atlas.gmail import MailError, run_mail
 from atlas.history import Conversation
 from atlas.images import ImageAttachment, load_image, pasted_image_path
 from atlas.model import ChatModel
@@ -354,6 +355,16 @@ class AtlasApp(App, inherit_bindings=False):
         if message in {"/clear", "clear"}:
             await self.clear_transcript()
             return
+        if message == "/review" or message.partition(" ")[0] == "/mail":
+            command = "review" if message == "/review" else message.partition(" ")[2].strip()
+            if command in {"review", "connect", "status", "disconnect"}:
+                event.input.disabled = True
+                self.run_mail_command(command)
+            else:
+                await self.query_one("#transcript", VerticalScroll).mount(
+                    Static("Use /mail connect, /mail status, or /mail disconnect.", markup=False)
+                )
+            return
         if message == "/detach":
             self.attached_image = None
             event.input.placeholder = MESSAGE_PLACEHOLDER
@@ -375,6 +386,25 @@ class AtlasApp(App, inherit_bindings=False):
         self.started = monotonic()
         self.refresh_turn()
         self.ask_agent(message, self.started, image)
+
+    @work
+    async def run_mail_command(self, command: str) -> None:
+        entry = self.query_one(Input)
+        transcript = self.query_one("#transcript", VerticalScroll)
+        result = MessageBox(Text("Opening Google sign-in…" if command == "connect" else "Working…"))
+        try:
+            await transcript.mount(result)
+            transcript.scroll_end(animate=False, immediate=True)
+            try:
+                message = await to_thread(run_mail, command, self.model)
+                result.update(format_answer(message) if command == "review" else Text(message))
+            except MailError as exc:
+                result.update(Text(str(exc)))
+            except Exception:
+                result.update(Text("Gmail setup or review failed. Check your configuration and retry."))
+        finally:
+            entry.disabled = False
+            entry.focus()
 
     @on(ComposerInput.ImageDropped)
     async def on_image_dropped(self, event: ComposerInput.ImageDropped) -> None:

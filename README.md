@@ -39,6 +39,33 @@ The launcher loads `.env` and the optional `config.yaml` from the checkout. Type
 The cleared view persists across restarts. Atlas keeps the saved chat and uses
 it as conversation context.
 
+## Gmail review beta
+
+Gmail setup currently uses the Atlas desktop OAuth client JSON and an approved
+Google test account. Keep the JSON outside the checkout. Use an OS credential
+store such as Secret Service on Linux to stay signed in across launches.
+If the store is unavailable, Atlas keeps the sign-in in memory for that
+session and asks you to reconnect after restart.
+
+```sh
+export ATLAS_GMAIL_ENABLED=1
+export ATLAS_GMAIL_CLIENT_FILE="$HOME/Downloads/your-client-file.json"
+atlas
+```
+
+Use `/mail connect` and finish Google sign-in in your browser. Then run
+`/review` for a briefing with an overview, messages to reply to, deadlines, important
+updates, low-priority mail, and suggested next steps.
+Use `/mail status` to check the active account and `/mail disconnect` to
+remove its local session.
+
+Atlas requests read-only Gmail access. Running `/review` sends selected
+email excerpts to the same model provider configured for chat. Reviews and
+excerpts stay out of saved chat history. Before public distribution, include
+this data flow in Google's verification submission and complete any required
+assessment for hosted processing.
+
+
 ## Image input
 
 Use a vision-capable model. Drag an image onto the input field if your terminal

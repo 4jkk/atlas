@@ -3,7 +3,12 @@ set -eu
 
 atlas_root=$(dirname "$(dirname "$(realpath "$0")")")
 cd "$atlas_root"
-if [ -f .env ]; then
-    exec uv run --env-file .env -- atlas "$@"
+if [ "${ATLAS_GMAIL_ENABLED:-}" = 1 ]; then
+    set -- --extra gmail -- atlas "$@"
+else
+    set -- -- atlas "$@"
 fi
-exec uv run -- atlas "$@"
+if [ -f .env ]; then
+    exec uv run --env-file .env "$@"
+fi
+exec uv run "$@"
