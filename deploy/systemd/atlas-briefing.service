@@ -1,0 +1,11 @@
+[Unit]
+Description=Prepare the Atlas morning briefing
+
+[Service]
+Type=oneshot
+Environment=ATLAS_GMAIL_ENABLED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/atlas/briefing.env
+ExecStart=%h/.local/bin/atlas --run-briefing
+TimeoutStartSec=5min
+UMask=0077

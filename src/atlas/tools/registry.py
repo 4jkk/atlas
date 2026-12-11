@@ -2,7 +2,7 @@ from functools import partial
 from pathlib import Path
 
 from atlas.agent import Tool
-from atlas.tools import files, search, terminal, utilities, web, workspace
+from atlas.tools import contacts, files, search, terminal, utilities, web, workspace
 
 
 def configured_tools(config, confirm, *, personal=None, browser=None):
@@ -27,6 +27,9 @@ def configured_tools(config, confirm, *, personal=None, browser=None):
         return gated(f"{label} and share the result with the model", handler)
 
     tools = [
+        Tool("search_contacts", "Look up a named person’s phone numbers in the user's connected Google Contacts. "
+             "Use for explicit user requests for a contact's number, never for bulk searches.",
+             {"name": string}, ("name",), contacts.search_phone_numbers),
         Tool("search_web", "Find public web pages.", {"query": string}, ("query",), search.search_web),
         Tool("search_local", "Find filenames in the home folder.", {"query": string}, ("query",), local_search),
         Tool("fetch_url", "Read text from a public URL.", {"url": string}, ("url",), web.fetch_url),

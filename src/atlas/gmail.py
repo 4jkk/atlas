@@ -10,7 +10,15 @@ import httpx2
 SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 API = "https://gmail.googleapis.com/gmail/v1/users/me"
 TOKEN = "https://oauth2.googleapis.com/token"
-SERVICE = "atlas.gmail"
+CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events.readonly"
+CALENDAR_LIST_SCOPE = "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
+LEGACY_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events.owned.readonly"
+CALENDAR_EVENT_SCOPES = (CALENDAR_SCOPE, LEGACY_CALENDAR_SCOPE)
+TASKS_SCOPE = "https://www.googleapis.com/auth/tasks.readonly"
+CONTACTS_SCOPE = "https://www.googleapis.com/auth/contacts.readonly"
+EMAIL_SCOPE = "https://www.googleapis.com/auth/userinfo.email"
+SERVICE = "atlas.google"
+LEGACY_SERVICE = "atlas.gmail"
 SESSION_ACCOUNTS = {}
 
 
@@ -19,7 +27,7 @@ class MailError(Exception):
 
 
 def client_config():
-    path = os.getenv("ATLAS_GMAIL_CLIENT_FILE")
+    path = os.getenv("ATLAS_GOOGLE_CLIENT_FILE") or os.getenv("ATLAS_GMAIL_CLIENT_FILE")
     source = Path(path).expanduser() if path else files("atlas").joinpath("gmail-client.json")
     try:
         config = json.loads(source.read_text(encoding="utf-8"))
@@ -33,7 +41,7 @@ def client_config():
             "token_uri": TOKEN,
         }}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        raise MailError("Set ATLAS_GMAIL_CLIENT_FILE to a Google desktop OAuth client JSON.") from None
+        raise MailError("Set ATLAS_GOOGLE_CLIENT_FILE to a Google desktop OAuth client JSON.") from None
 
 
 def dependencies():
@@ -54,7 +62,7 @@ def gmail_get(client, credentials, path, **params):
         headers={"Authorization": f"Bearer {credentials.token}"},
     )
     if response.status_code == 401:
-        raise MailError("Gmail authorization expired. Run /mail disconnect and /mail connect.")
+        raise MailError("Gmail authorization expired. Run /connect.")
     response.raise_for_status()
     return response.json()
 
@@ -104,74 +112,149 @@ def review(client, credentials, model):
     return result.strip()
 
 
-def run_mail(command, model):
-    config = client_config()
-    keyring, RefreshError, Request, Credentials, Flow = dependencies()
-    client_id = config["installed"]["client_id"]
-    try:
-        account = SESSION_ACCOUNTS.get(client_id)
-        session_only = account is not None
-        store_available = True
-        if not session_only:
+class GoogleConnection:
+    def __init__(self):
+        self.config = client_config()
+        self.keyring, self.refresh_error, self.request, self.credentials, self.flow = dependencies()
+        self.client_id = self.config["installed"]["client_id"]
+        self.available = True
+
+    def load(self):
+        if self.client_id in SESSION_ACCOUNTS:
+            return SESSION_ACCOUNTS[self.client_id]
+        try:
+            saved = self.keyring.get_password(SERVICE, self.client_id)
+            if saved:
+                return json.loads(saved)
+            legacy = self.keyring.get_password(LEGACY_SERVICE, self.client_id)
+            if legacy:
+                return {**json.loads(legacy), "scopes": [SCOPE], "legacy": True}
+        except self.keyring.errors.KeyringError:
+            self.available = False
+        return None
+
+    def save(self, account, *, legacy=False):
+        if self.available:
             try:
-                saved = keyring.get_password(SERVICE, client_id)
-            except keyring.errors.KeyringError:
-                store_available = False
-            else:
-                account = json.loads(saved) if saved else None
+                service = LEGACY_SERVICE if legacy else SERVICE
+                self.keyring.set_password(service, self.client_id, json.dumps(account))
+                SESSION_ACCOUNTS.pop(self.client_id, None)
+                return True
+            except self.keyring.errors.KeyringError:
+                self.available = False
+        SESSION_ACCOUNTS[self.client_id] = account
+        return False
 
-        def save_account(value):
-            if store_available and not session_only:
-                try:
-                    keyring.set_password(SERVICE, client_id, json.dumps(value))
-                    return True
-                except keyring.errors.KeyringError:
-                    pass
-            SESSION_ACCOUNTS[client_id] = value
-            return False
+    def disconnect(self):
+        SESSION_ACCOUNTS.pop(self.client_id, None)
+        if self.available:
+            try:
+                for service in (SERVICE, LEGACY_SERVICE, "atlas.calendar"):
+                    if self.keyring.get_password(service, self.client_id):
+                        self.keyring.delete_password(service, self.client_id)
+            except self.keyring.errors.KeyringError:
+                self.available = False
+        if not self.available:
+            return "Google session cleared from memory. Unlock the keyring to remove any saved sign-in."
+        return "Google disconnected."
 
-        if command == "disconnect":
-            if session_only:
-                del SESSION_ACCOUNTS[client_id]
-            elif account:
-                keyring.delete_password(SERVICE, client_id)
-            elif not store_available:
-                return "No Gmail session is active. Unlock the credential store to remove any saved sign-in."
-            return "Gmail disconnected. You can also revoke Atlas access in your Google Account."
-        if command == "status":
-            if not account:
-                return "Gmail is not connected."
-            suffix = " (this Atlas session only)" if session_only else ""
-            return f"Gmail connected: {account['email']}{suffix}"
+    def connect(self, account):
+        requested = [SCOPE, CALENDAR_SCOPE, CALENDAR_LIST_SCOPE, TASKS_SCOPE, CONTACTS_SCOPE, "openid", EMAIL_SCOPE]
+        flow = self.flow.from_client_config(self.config, requested, autogenerate_code_verifier=True)
+        options = {"login_hint": account["email"]} if account else {}
+        try:
+            flow.run_local_server(
+                host="127.0.0.1", port=0, timeout_seconds=180,
+                authorization_prompt_message=None, prompt="consent select_account",
+                success_message="Return to Atlas to see your connection status.",
+                **options,
+            )
+            token = flow.oauth2session.token
+        except Warning as exc:
+            # OAuthlib reports a partial scope grant after validating the OAuth response.
+            token = getattr(exc, "token", None)
+            if not token:
+                raise MailError("Google sign-in did not complete. Your existing connection was kept.") from None
+            flow.oauth2session.token = token
+        except Exception:
+            raise MailError("Google sign-in did not complete. Your existing connection was kept.") from None
+        granted = token.get("scope", requested)
+        if isinstance(granted, str):
+            granted = granted.split()
+        scopes = [scope for scope in (SCOPE, *CALENDAR_EVENT_SCOPES, CALENDAR_LIST_SCOPE, TASKS_SCOPE, CONTACTS_SCOPE) if scope in granted]
+        credentials = flow.credentials
+        if not set(scopes).intersection((SCOPE, *CALENDAR_EVENT_SCOPES, TASKS_SCOPE, CONTACTS_SCOPE)) or not credentials.refresh_token:
+            raise MailError("Google did not grant usable read-only access. Your existing connection was kept.")
+        effective_scopes = set(scopes)
+        if CALENDAR_SCOPE in effective_scopes:
+            effective_scopes.add(LEGACY_CALENDAR_SCOPE)
+        if account and not set(account["scopes"]).issubset(effective_scopes):
+            raise MailError("The new sign-in omitted existing permissions. Your existing connection was kept.")
         with httpx2.Client(timeout=20, trust_env=False, follow_redirects=False) as client:
-            if command == "connect":
-                if account:
-                    return "Disconnect the current Gmail account before connecting another."
-                flow = Flow.from_client_config(config, [SCOPE], autogenerate_code_verifier=True)
-                credentials = flow.run_local_server(
-                    host="127.0.0.1", port=0, timeout_seconds=180,
-                    authorization_prompt_message=None, prompt="consent select_account",
-                    success_message="You can close this tab and return to Atlas.",
-                )
-                if not credentials.refresh_token:
-                    raise MailError("Google did not grant offline access. Reconnect and approve access.")
-                email = gmail_get(client, credentials, "/profile")["emailAddress"]
-                persisted = save_account({
-                    "email": email, "credentials": json.loads(credentials.to_json()),
-                })
-                suffix = "" if persisted else " (this Atlas session only; credential store unavailable)"
-                return f"Gmail connected: {email}{suffix}"
-            if not account:
-                raise MailError("Run /mail connect first.")
-            credentials = Credentials.from_authorized_user_info(account["credentials"], [SCOPE])
+            response = client.get("https://openidconnect.googleapis.com/v1/userinfo", headers={
+                "Authorization": f"Bearer {credentials.token}",
+            })
+            response.raise_for_status()
+            identity = response.json()
+        email = identity.get("email")
+        if not email or not identity.get("email_verified"):
+            raise MailError("Google could not verify the selected email address.")
+        if account and email.casefold() != account["email"].casefold():
+            raise MailError("Choose the connected Google account, or disconnect it before switching accounts.")
+        saved = self.save({"email": email, "scopes": scopes, "credentials": json.loads(credentials.to_json())})
+        suffix = "" if saved else " (this Atlas session only)"
+        return google_status_text(email, scopes) + suffix
+
+    def fetch(self, scope, fetch):
+        account = self.load()
+        accepted = (scope,) if isinstance(scope, str) else scope
+        if not account or not set(accepted).intersection(account["scopes"]):
+            raise MailError("Open /connect and grant access to this Google service.")
+        credentials = self.credentials.from_authorized_user_info(account["credentials"], account["scopes"])
+        try:
             if not credentials.valid:
-                credentials.refresh(Request())
+                credentials.refresh(self.request())
                 account["credentials"] = json.loads(credentials.to_json())
-                save_account(account)
-            return review(client, credentials, model)
-    except RefreshError:
-        raise MailError("Gmail authorization expired. Run /mail disconnect and /mail connect.") from None
+                if self.client_id not in SESSION_ACCOUNTS:
+                    self.save(account, legacy=account.get("legacy", False))
+            with httpx2.Client(timeout=20, trust_env=False, follow_redirects=False) as client:
+                return fetch(client, credentials)
+        except self.refresh_error:
+            raise MailError("Google authorization expired. Open /connect to update access.") from None
+        except httpx2.HTTPError as exc:
+            raise MailError("Could not reach Google or complete the request.") from exc
+
+
+def google_status_text(email, scopes):
+    mail = "Gmail connected" if SCOPE in scopes else "Gmail needs access"
+    if CALENDAR_SCOPE in scopes and CALENDAR_LIST_SCOPE in scopes:
+        calendar = "Calendar connected"
+    elif set(CALENDAR_EVENT_SCOPES).intersection(scopes):
+        calendar = "Primary calendar only"
+    else:
+        calendar = "Calendar needs access"
+    tasks = "Tasks connected" if TASKS_SCOPE in scopes else "Tasks needs access"
+    contacts = "Contacts connected" if CONTACTS_SCOPE in scopes else "Contacts needs access"
+    return f"Google · {email} · {mail} · {calendar} · {tasks} · {contacts}"
+
+
+def google_connection(action):
+    connection = GoogleConnection()
+    account = connection.load()
+    if action == "status":
+        if not account:
+            return False, "Google · Not connected"
+        label = google_status_text(account["email"], account["scopes"])
+        if connection.client_id in SESSION_ACCOUNTS:
+            label += " (this Atlas session only)"
+        return True, label
+    if action == "disconnect":
+        return connection.disconnect()
+    try:
+        return connection.connect(account)
     except httpx2.HTTPError:
-        raise MailError("Could not reach Gmail or complete the review with the configured model.") from None
-    except keyring.errors.KeyringError:
-        raise MailError("Unlock or configure your system credential store before using Gmail.") from None
+        raise MailError("Could not verify Google sign-in. Your existing connection was kept.") from None
+
+
+def run_mail(model):
+    return GoogleConnection().fetch(SCOPE, lambda client, credentials: review(client, credentials, model))

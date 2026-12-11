@@ -6,6 +6,7 @@ from importlib.resources import files
 
 TOOL_DISPLAY_NAMES = {
     "search_web": "Web Search",
+    "search_contacts": "Google Contacts",
     "search_local": "Local Search",
     "fetch_url": "Fetch URL",
     "calculate": "Calculator",

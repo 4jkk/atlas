@@ -53,11 +53,11 @@ export ATLAS_GMAIL_CLIENT_FILE="$HOME/Downloads/your-client-file.json"
 atlas
 ```
 
-Use `/mail connect` and finish Google sign-in in your browser. Then run
-`/review` for a briefing with an overview, messages to reply to, deadlines, important
-updates, low-priority mail, and suggested next steps.
-Use `/mail status` to check the active account and `/mail disconnect` to
-remove its local session.
+Run `/connect`, select **Google**, and sign in through your browser. The
+same Google connection supplies Gmail and Calendar, based on the permissions
+you grant. Use `/connect` to see the connected address, update access, or
+disconnect. Existing Gmail users can update access with the same account to
+add Calendar. Use `/review` for the inbox briefing.
 
 Atlas requests read-only Gmail access. Running `/review` sends selected
 email excerpts to the same model provider configured for chat. Reviews and
@@ -65,6 +65,48 @@ excerpts stay out of saved chat history. Before public distribution, include
 this data flow in Google's verification submission and complete any required
 assessment for hosted processing.
 
+
+## Calendar and morning briefing
+
+Add the `https://www.googleapis.com/auth/calendar.events.readonly` and
+`https://www.googleapis.com/auth/calendar.calendarlist.readonly` scopes to the
+Google app in **Google Auth Platform → Data Access**. Atlas also
+requests your Google email address to verify the connected account. Start
+Atlas with `ATLAS_GMAIL_ENABLED=1` and the existing OAuth client, then open
+`/connect` to sign in or update access. Use `/today` or `/tomorrow`
+for the calendars visible in Google Calendar, and `/review` for both your calendar and inbox.
+
+To include tasks, enable the **Google Tasks API** in the same Cloud project,
+add `https://www.googleapis.com/auth/tasks.readonly` under **Data Access**, then
+use `/connect` to update Google access. The agenda shows open tasks due on the
+selected day in a separate section.
+
+On Linux, the example user timer prepares a briefing at 8:00 AM local time,
+even when the TUI is closed. Keep your model and Google client settings in the
+checkout's `.env` or set them in `~/.config/atlas/briefing.env`. The timer cannot
+reuse a session-only sign-in, so connect with an unlocked OS keyring.
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp deploy/systemd/atlas-briefing.* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now atlas-briefing.timer
+systemctl --user start atlas-briefing.service
+```
+
+Run `/briefing` to read the latest result. Atlas stores only the latest scheduled
+briefing in `~/.atlas/briefing.json` with owner-only file permissions and sends a
+desktop notification without inbox or calendar details. Edit the timer's
+`OnCalendar` setting to change the time. Run `systemctl --user status
+atlas-briefing.service` to check a failed run.
+
+## Google Contacts
+
+Enable the **Google People API** in the Atlas Cloud project, add
+`https://www.googleapis.com/auth/contacts.readonly` under **Data Access**, and
+update access from `/connect`. Then ask Atlas a question like
+“What’s Priya’s phone number?” Atlas looks up the named contact and shares the
+match with your configured chat model. The answer is part of normal chat history.
 
 ## Image input
 
@@ -75,22 +117,11 @@ sends the image with that message and saves only the attachment name in the
 transcript. Use `/detach` to remove the queued image before sending.
 PNG, JPEG, and WebP images up to 10 MiB are supported.
 
-## Sidebar clock and weather
+## Sidebar
 
-The clock uses your system time zone and updates every second. To enable
-weather, add your latitude and longitude to `config.yaml` in the Atlas checkout.
-These example coordinates are for Berlin.
-
-```yaml
-weather:
-  latitude: 52.52
-  longitude: 13.41
-```
-
-Restart Atlas after saving the file. Atlas fetches current conditions from
-[Open-Meteo](https://open-meteo.com/en/docs) at startup and once every hour
-while the TUI is open. If a refresh fails, the last successful reading is
-marked stale.
+The sidebar shows the local time, date, and time zone. The configured
+provider and model appear at the bottom. Ask Atlas for the weather when
+you need a report.
 
 See the [v1 release checklist](docs/v1-checklist.md).
 

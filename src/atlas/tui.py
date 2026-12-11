@@ -1,13 +1,14 @@
+import sys
 import re
 import sqlite3
-from asyncio import to_thread
+from asyncio import Future as AsyncFuture, to_thread
 from concurrent.futures import Future
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
 
 from pylatexenc.latex2text import LatexNodes2Text
-from rich.cells import split_graphemes
+from rich.cells import cell_len, split_graphemes
 from rich.markdown import Markdown
 from rich.segment import Segment
 from rich.style import Style
@@ -27,13 +28,14 @@ from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from atlas.agent import run_agent
-from atlas.config import WeatherLocation, load_config
-from atlas.gmail import MailError, run_mail
+from atlas.config import load_config
+from atlas.briefing import build_briefing, run_scheduled, show_briefing
+from atlas.calendar_review import run_calendar
+from atlas.gmail import MailError, google_connection
 from atlas.history import Conversation
 from atlas.images import ImageAttachment, load_image, pasted_image_path
 from atlas.model import ChatModel
 from atlas.tools.registry import configured_tools
-from atlas.weather import current_weather
 
 
 MATH_OR_CODE = re.compile(
@@ -206,42 +208,124 @@ class ApprovalRequest(Vertical):
             self.decision.set_result(False)
 
 
-class DeploymentSidebar(VerticalScroll):
-    def __init__(self, location: WeatherLocation | None) -> None:
+class ConnectionMenu(Vertical):
+    BINDINGS = [("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    ConnectionMenu { height: auto; margin-bottom: 1; padding: 1 2;
+                     background: #151515; border-left: solid #666666; }
+    ConnectionMenu OptionList { height: auto; background: #151515; }
+    """
+
+    def __init__(self, connected, label, choice):
+        super().__init__()
+        self.connected = connected
+        self.label = label
+        self.choice = choice
+
+    def compose(self) -> ComposeResult:
+        yield Static(Text("Connect an account"), markup=False)
+        yield OptionList(
+            Option(Text(self.label), id="google"),
+            Option("Cancel", id="cancel"),
+            compact=True,
+        )
+
+    def on_mount(self):
+        self.query_one(OptionList).focus()
+
+    @on(OptionList.OptionSelected)
+    def select(self, event):
+        event.stop()
+        if event.option_id == "google":
+            options = event.option_list
+            options.clear_options()
+            options.add_option(Option("Update Google access" if self.connected else "Sign in to Google", id="connect"))
+            if self.connected:
+                options.add_option(Option("Disconnect Google", id="disconnect"))
+            options.add_option(Option("Cancel", id="cancel"))
+            options.highlighted = 0
+        elif not self.choice.done():
+            self.choice.set_result(event.option_id)
+
+    def action_cancel(self):
+        if not self.choice.done():
+            self.choice.set_result("cancel")
+
+    def on_unmount(self):
+        self.action_cancel()
+
+
+CLOCK_DIGITS = {
+    "0": ("█▀█", "█ █", "▀▀▀"),
+    "1": (" ▀█", "  █", "  ▀"),
+    "2": ("▀▀█", "█▀▀", "▀▀▀"),
+    "3": ("▀▀█", " ▀█", "▀▀▀"),
+    "4": ("█ █", "▀▀█", "  ▀"),
+    "5": ("█▀▀", "▀▀█", "▀▀▀"),
+    "6": ("█▀▀", "█▀█", "▀▀▀"),
+    "7": ("▀▀█", "  █", "  ▀"),
+    "8": ("█▀█", "█▀█", "▀▀▀"),
+    "9": ("█▀█", "▀▀█", "▀▀▀"),
+    ":": (" ", "▪", "▪"),
+}
+
+
+class DeploymentSidebar(Vertical):
+    def __init__(self, provider: str, model: str) -> None:
         super().__init__(id="deployment")
-        self.location = location
-        self.last_weather = None
+        self.provider = provider
+        self.model = model
+        self.last_minute = None
+
+    def compose(self) -> ComposeResult:
+        yield Static(Text("ATLAS", style="bold"), id="banner", markup=False)
+        with Vertical(id="sidebar-bottom"):
+            with Vertical(id="clock-box"):
+                yield Static(id="clock", markup=False)
+                yield Static(id="clock-date", markup=False)
+            yield Static(id="deployment-footer", markup=False)
 
     def on_mount(self) -> None:
         self.update_clock()
         self.set_interval(1, self.update_clock)
-        if self.location is not None:
-            self.update_weather()
-            self.set_interval(3600, self.update_weather)
 
-    def update_clock(self) -> None:
-        clock = datetime.now().astimezone().strftime("%H:%M:%S %Z")
-        self.query_one("#clock", Static).update(Text(clock, overflow="fold"))
-
-    @work(exclusive=True)
-    async def update_weather(self) -> None:
-        if self.location is None:
+    def update_clock(self, *, force: bool = False) -> None:
+        now = datetime.now().astimezone()
+        minute = now.replace(second=0, microsecond=0)
+        if not force and minute == self.last_minute:
             return
-        try:
-            self.last_weather = await to_thread(current_weather, self.location)
-        except (OSError, ValueError, KeyError, TypeError):
-            display = (
-                f"{self.last_weather} · stale" if self.last_weather else "Weather unavailable"
-            )
-        else:
-            display = self.last_weather
-        self.query_one("#weather", Static).update(Text(display, overflow="fold"))
+        self.last_minute = minute
+        time_text = now.strftime("%H:%M")
+        rows = [" ".join(CLOCK_DIGITS[digit][row] for digit in time_text) for row in range(3)]
+        width = min(self.size.width, cell_len(self.provider) + 1 + cell_len(self.model))
+        full = width - 2 >= max(map(cell_len, rows)) and self.size.height >= 12
+        clock = "\n".join(rows) if full else time_text
+        self.query_one("#clock", Static).update(Text(clock, no_wrap=True, overflow="crop"))
+        self.query_one("#clock-date", Static).update(
+            Text(now.strftime("%a %d %b · %Z"), no_wrap=True, overflow="ellipsis")
+        )
 
     def on_resize(self, event: events.Resize) -> None:
-        banner = self.query_one("#banner", Static)
         width = event.size.width
-        artwork = ATLAS_BANNER if width >= max(map(len, ATLAS_BANNER.splitlines())) else "ATLAS"
-        banner.update(Text(artwork, style="bold", no_wrap=True, overflow="crop"))
+        artwork = ATLAS_BANNER if width >= max(map(len, ATLAS_BANNER.splitlines())) and event.size.height >= 8 else "ATLAS"
+        self.query_one("#banner", Static).update(Text(artwork, style="bold", no_wrap=True, overflow="crop"))
+        self.update_clock(force=True)
+        footer_width = max(1, min(width, cell_len(self.provider) + 1 + cell_len(self.model)))
+        self.query_one("#sidebar-bottom", Vertical).styles.width = footer_width
+        width = footer_width
+        provider = Text(self.provider, style="bold #80c7bf")
+        model = Text(self.model, style="bold #d8c18d")
+        if width < 3:
+            model.truncate(width, overflow="ellipsis")
+            footer = model
+        else:
+            provider_width = provider.cell_len
+            if provider_width + 1 + model.cell_len > width:
+                provider_width = min(provider_width, (width - 1) // 2)
+            provider.truncate(provider_width, overflow="ellipsis")
+            model.truncate(width - provider_width - 1, overflow="ellipsis")
+            footer = Text(no_wrap=True, overflow="crop").append(provider).append(" ").append(model)
+        self.query_one("#deployment-footer", Static).update(footer)
 
 
 class ComposerInput(Input):
@@ -277,18 +361,19 @@ class AtlasApp(App, inherit_bindings=False):
     #composer { height: auto; padding: 0 2; }
     Input { background: #171717; border: tall #333333; }
     Input:focus { border: tall #787878; }
-    #deployment .detail, #clock, #weather { width: 100%; height: auto; }
-    #clock, #weather { color: #adadad; }
-    #clock { text-style: bold; }
+    #sidebar-bottom { dock: bottom; height: auto; }
+    #clock-box { width: 100%; height: auto; border: solid #ffffff; }
+    #clock { height: auto; color: #f3f3f3; text-style: bold; text-align: center; }
+    #clock-date { height: 1; color: #adadad; text-align: center; }
+    #deployment-footer { height: 1; width: 100%; }
     """
 
     def __init__(self, model, tools, conversation=None, *, config=None) -> None:
         super().__init__()
         self.model = model
-        self.weather_location = config.weather if config is not None else None
         self.tools = tools if config is None else [
             tool for tool in configured_tools(config, self.confirm_tool)
-            if tool.name in {"search_web", "current_time", "calculate", "run_command"}
+            if tool.name in {"search_web", "search_contacts", "current_time", "calculate", "run_command"}
         ]
         self.conversation = conversation
         self.transcript = conversation.transcript_with_timing() if conversation else []
@@ -310,19 +395,7 @@ class AtlasApp(App, inherit_bindings=False):
                             yield self.elapsed_label(elapsed)
                 with Vertical(id="composer"):
                     yield ComposerInput(placeholder=MESSAGE_PLACEHOLDER, select_on_focus=False)
-            with DeploymentSidebar(self.weather_location):
-                yield Static(Text("ATLAS", style="bold"), id="banner", markup=False)
-                yield Static(
-                    Text(self.model.provider_name, style="bold #80c7bf", overflow="fold"),
-                    classes="detail", markup=False,
-                )
-                yield Static(
-                    Text(self.model.model, style="bold #d8c18d", overflow="fold"),
-                    classes="detail", markup=False,
-                )
-                yield Static(id="clock", markup=False)
-                weather = "Loading weather…" if self.weather_location else "Weather location unset"
-                yield Static(weather, id="weather", markup=False)
+            yield DeploymentSidebar(self.model.provider_name, self.model.model)
 
     @staticmethod
     def elapsed_label(elapsed: float) -> Static:
@@ -355,15 +428,15 @@ class AtlasApp(App, inherit_bindings=False):
         if message in {"/clear", "clear"}:
             await self.clear_transcript()
             return
-        if message == "/review" or message.partition(" ")[0] == "/mail":
-            command = "review" if message == "/review" else message.partition(" ")[2].strip()
-            if command in {"review", "connect", "status", "disconnect"}:
-                event.input.disabled = True
-                self.run_mail_command(command)
-            else:
-                await self.query_one("#transcript", VerticalScroll).mount(
-                    Static("Use /mail connect, /mail status, or /mail disconnect.", markup=False)
-                )
+        command = message.partition(" ")[0]
+        if command in {"/mail", "/calendar"}:
+            await self.query_one("#transcript", VerticalScroll).mount(
+                Static("Use /connect to manage Gmail and Calendar.", markup=False)
+            )
+            return
+        if command in {"/review", "/today", "/tomorrow", "/briefing", "/connect"}:
+            event.input.disabled = True
+            self.run_google_command(command)
             return
         if message == "/detach":
             self.attached_image = None
@@ -388,23 +461,60 @@ class AtlasApp(App, inherit_bindings=False):
         self.ask_agent(message, self.started, image)
 
     @work
-    async def run_mail_command(self, command: str) -> None:
+    async def run_google_command(self, command: str) -> None:
         entry = self.query_one(Input)
         transcript = self.query_one("#transcript", VerticalScroll)
-        result = MessageBox(Text("Opening Google sign-in…" if command == "connect" else "Working…"))
+        result = MessageBox(Text("Working…"))
         try:
             await transcript.mount(result)
             transcript.scroll_end(animate=False, immediate=True)
             try:
-                message = await to_thread(run_mail, command, self.model)
-                result.update(format_answer(message) if command == "review" else Text(message))
+                if command == "/review":
+                    message, _ = await to_thread(build_briefing, self.model)
+                elif command == "/briefing":
+                    message = await to_thread(show_briefing)
+                elif command in {"/today", "/tomorrow"}:
+                    message = await to_thread(run_calendar, tomorrow=command == "/tomorrow")
+                else:
+                    await result.remove()
+                    message = await self.manage_connections(transcript)
+                    if message:
+                        await transcript.mount(MessageBox(Text(message)))
+                        transcript.scroll_end(animate=False, immediate=True)
+                    return
+                result.update(format_answer(message) if command in {"/review", "/today", "/tomorrow", "/briefing"} else Text(message))
             except MailError as exc:
+                if not result.is_attached:
+                    await transcript.mount(result)
                 result.update(Text(str(exc)))
             except Exception:
-                result.update(Text("Gmail setup or review failed. Check your configuration and retry."))
+                if not result.is_attached:
+                    await transcript.mount(result)
+                result.update(Text("Google setup or review failed. Check your configuration and retry."))
         finally:
             entry.disabled = False
             entry.focus()
+
+    async def manage_connections(self, transcript: VerticalScroll) -> str:
+        try:
+            connected, label = await to_thread(google_connection, "status")
+        except MailError:
+            connected, label = False, "Google · Not configured"
+        choice = AsyncFuture()
+        menu = ConnectionMenu(connected, label, choice)
+        await transcript.mount(menu)
+        transcript.scroll_end(animate=False, immediate=True)
+        action = await choice
+        await menu.remove()
+        if action == "cancel":
+            return ""
+        progress = MessageBox(Text("Opening Google sign-in…" if action == "connect" else "Disconnecting…"))
+        await transcript.mount(progress)
+        transcript.scroll_end(animate=False, immediate=True)
+        try:
+            return await to_thread(google_connection, action)
+        finally:
+            await progress.remove()
 
     @on(ComposerInput.ImageDropped)
     async def on_image_dropped(self, event: ComposerInput.ImageDropped) -> None:
@@ -515,6 +625,8 @@ class AtlasApp(App, inherit_bindings=False):
 def main() -> None:
     try:
         model = ChatModel.from_env()
+        if sys.argv[1:] == ["--run-briefing"]:
+            raise SystemExit(0 if run_scheduled(model) else 1)
         config = load_config()
         conversation = Conversation(Path.home() / ".atlas" / "history.sqlite3")
         app = AtlasApp(model, [], conversation, config=config)
