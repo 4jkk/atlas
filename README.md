@@ -278,3 +278,21 @@ to generate that summary.
 
 Edit `src/atlas/SYSTEM.md` to customize Atlas’s system instructions. Atlas
 reads the file for each turn and appends the current runtime details.
+
+## Durable memory and conversation search
+
+Atlas reads `~/.atlas/memories/USER.md` and `~/.atlas/memories/MEMORY.md`
+on each chat turn. You can edit them directly. Atlas includes up to 2,000
+characters per file in the context it sends to your model.
+
+Ask Atlas directly, for example, **Remember that I prefer metric units**.
+Atlas saves your preference or durable project fact through its Memory tool.
+
+- `/memory` shows the files and IDs of entries saved from chat.
+- `/forget <id>` removes a saved entry from its Markdown file. Earlier chat
+  messages about it remain in conversation history.
+- `/find <query>` shows exact excerpts from earlier messages, including
+  messages hidden with `/clear`. Atlas can also use Conversation Search
+  to answer requests about earlier messages.
+
+The slash commands are handled locally and do not add turns to the saved chat.

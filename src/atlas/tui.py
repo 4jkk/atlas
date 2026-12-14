@@ -28,13 +28,14 @@ from textual.visual import RenderOptions, RichVisual, Visual
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
-from atlas.agent import run_agent
+from atlas.agent import Tool, run_agent
 from atlas.config import load_config
 from atlas.briefing import GOOGLE_SKILLS, build_briefing, run_briefing_skill, run_scheduled, show_briefing
 from atlas.calendar_review import run_calendar
 from atlas.gmail import MailError, google_connection
 from atlas.history import Conversation
 from atlas.images import ImageAttachment, load_image, pasted_image_path
+from atlas.memory import Memory
 from atlas.model import ChatModel
 from atlas.skills import REVIEW_REQUEST, Skill, load_skills
 from atlas.tools.browser import browser_session
@@ -371,7 +372,7 @@ class AtlasApp(App, inherit_bindings=False):
     #deployment-footer { height: 1; width: 100%; }
     """
 
-    def __init__(self, model, tools, conversation=None, *, config=None) -> None:
+    def __init__(self, model, tools, conversation=None, *, config=None, memory=None) -> None:
         super().__init__()
         self.model = model
         self.skills = load_skills()
@@ -383,6 +384,24 @@ class AtlasApp(App, inherit_bindings=False):
             }
         ]
         self.conversation = conversation
+        self.memory = memory
+        if memory is not None:
+            self.tools = [*self.tools, Tool(
+                "save_memory",
+                "Save a durable note when the user asks you to remember it. "
+                "Use user for personal preferences or project for durable project facts.",
+                {"target": {"type": "string", "enum": ["user", "project"]},
+                 "text": {"type": "string"}},
+                ("target", "text"), memory.remember,
+            )]
+        if conversation is not None:
+            self.tools = [*self.tools, Tool(
+                "search_conversation",
+                "Find saved chat excerpts and paired replies by literal substring. "
+                "Use a short distinctive phrase such as Cedar Archive, "
+                "without quotes or added words. If it returns nothing, retry with fewer words.",
+                {"query": {"type": "string"}}, ("query",), conversation.search,
+            )]
         self.transcript = conversation.transcript_with_timing() if conversation else []
         self.started = None
         self.response = None
@@ -436,6 +455,12 @@ class AtlasApp(App, inherit_bindings=False):
             await self.clear_transcript()
             return
         command = message.partition(" ")[0]
+        if command == "/remember":
+            self.notify("Unknown command. Ask Atlas in chat to remember something.")
+            return
+        if command in {"/memory", "/forget", "/find"}:
+            await self.run_memory_command(command, message.partition(" ")[2].strip())
+            return
         if command in {"/mail", "/calendar"}:
             await self.query_one("#transcript", VerticalScroll).mount(
                 Static("Use /connect to manage Gmail and Calendar.", markup=False)
@@ -486,6 +511,37 @@ class AtlasApp(App, inherit_bindings=False):
         self.started = monotonic()
         self.refresh_turn()
         self.ask_agent(message, self.started, image, skill)
+
+    async def run_memory_command(self, command: str, argument: str) -> None:
+        entry = self.query_one(Input)
+        entry.disabled = True
+        try:
+            text = await to_thread(self.memory_command_result, command, argument)
+        except (OSError, UnicodeError, ValueError, sqlite3.Error) as exc:
+            text = str(exc)
+        finally:
+            entry.disabled = False
+        transcript = self.query_one("#transcript", VerticalScroll)
+        await transcript.mount(Static(Text(text), markup=False))
+        transcript.anchor()
+        entry.focus()
+
+    def memory_command_result(self, command: str, argument: str) -> str:
+        if command == "/find":
+            if self.conversation is None:
+                return "Conversation history is unavailable."
+            matches = self.conversation.search(argument)
+            return "\n\n".join(
+                f"Turn {match['turn_id']} · {match['role']}\n{match['excerpt']}"
+                + (f"\nReply: {match['reply_excerpt']}" if "reply_excerpt" in match else "")
+                for match in matches
+            ) or "No matching messages."
+        if self.memory is None:
+            return "Durable memory is unavailable."
+        if command == "/memory":
+            return self.memory.show()
+        self.memory.forget(argument)
+        return "Removed the memory entry."
 
     @work
     async def run_google_command(self, command: str, *, skill: Skill | None = None, request: str = "") -> None:
@@ -603,6 +659,9 @@ class AtlasApp(App, inherit_bindings=False):
             previous_revision, history, summary = 0, (), ""
             if self.conversation and not browser_skill:
                 previous_revision, history, summary, warning = self.conversation.context(self.model)
+            memory, memory_warnings = self.memory.context() if self.memory else ({}, [])
+            if memory_warnings:
+                warning = " ".join(filter(None, (warning, *memory_warnings)))
             session = browser_session(self.confirm_tool, headed=True) if browser_skill else nullcontext()
             with session as browser:
                 tools = (
@@ -613,7 +672,7 @@ class AtlasApp(App, inherit_bindings=False):
                     self.model, message, tools,
                     history=history, summary=summary, completed_turn=None if browser_skill else turn,
                     persistent_history=self.conversation is not None and not browser_skill,
-                    image=image, skill=skill, tool_round_limit=20 if browser_skill else 6,
+                    image=image, skill=skill, memory=memory, tool_round_limit=20 if browser_skill else 6,
                     on_text=lambda text: self.call_from_thread(self.receive_text, text),
                     on_tool_round=lambda: self.call_from_thread(self.receive_text, None),
                 )
@@ -666,7 +725,8 @@ def main() -> None:
             raise SystemExit(0 if run_scheduled(model) else 1)
         config = load_config()
         conversation = Conversation(Path.home() / ".atlas" / "history.sqlite3")
-        app = AtlasApp(model, [], conversation, config=config)
+        memory = Memory(conversation.path.parent / "memories")
+        app = AtlasApp(model, [], conversation, config=config, memory=memory)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise SystemExit(f"Atlas: {exc}") from exc
 
