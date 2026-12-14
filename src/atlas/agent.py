@@ -39,12 +39,12 @@ class Tool:
 
 def run_agent(
     model, question, tools, *, on_text=None, on_tool_round=None,
-    history=(), summary="", completed_turn=None, persistent_history=False, image=None, skill=None, tool_round_limit=6,
+    history=(), summary="", completed_turn=None, persistent_history=False, image=None, skill=None, tool_round_limit=6, memory=None,
 ):
     registry = {tool.name: tool for tool in tools}
     schemas = [tool.schema() for tool in registry.values()]
     system_prompt = build_system_prompt(
-        model, registry, persistent_history=persistent_history, skill=skill,
+        model, registry, persistent_history=persistent_history, skill=skill, memory=memory,
     )
     messages = [{"role": "system", "content": system_prompt}]
     if summary:

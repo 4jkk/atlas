@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -53,6 +54,34 @@ class Conversation:
                     "ORDER BY id"
                 )
             ]
+
+    def search(self, query: str) -> list[dict]:
+        """Find literal matches in saved prompts and final replies."""
+        query = query.strip()
+        if not query or len(query) > 200:
+            raise ValueError("Enter a search query of 1 to 200 characters.")
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
+        matches = []
+        with self.connect() as db:
+            for turn_id, encoded in db.execute("SELECT id, messages FROM turns ORDER BY id DESC"):
+                turn = json.loads(encoded)
+                for message in (turn[-1], turn[0]):
+                    content = message["content"]
+                    match = pattern.search(content)
+                    if match is None:
+                        continue
+                    start = max(0, match.start() - 70)
+                    end = min(len(content), match.end() + 70)
+                    result = {
+                        "turn_id": turn_id, "role": message["role"],
+                        "excerpt": content[start:end],
+                    }
+                    if message["role"] == "user":
+                        result["reply_excerpt"] = turn[-1]["content"][:300]
+                    matches.append(result)
+                    if len(matches) == 5:
+                        return matches
+        return matches
 
     def clear_visible_transcript(self):
         with self.connect() as db:
