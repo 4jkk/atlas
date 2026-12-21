@@ -3,6 +3,7 @@ import json
 import os
 from importlib.resources import files
 from pathlib import Path
+from uuid import uuid4
 
 import httpx2
 
@@ -19,20 +20,36 @@ CONTACTS_SCOPE = "https://www.googleapis.com/auth/contacts.readonly"
 EMAIL_SCOPE = "https://www.googleapis.com/auth/userinfo.email"
 SERVICE = "atlas.google"
 LEGACY_SERVICE = "atlas.gmail"
-SESSION_ACCOUNTS = {}
+KEYRING_ERROR = (
+    "Google credential store unavailable. Set up or unlock your OS keyring, then retry."
+)
 
 
 class MailError(Exception):
     pass
 
 
+class CredentialStoreError(MailError):
+    pass
+
+
+class GoogleConsentRequired(MailError):
+    pass
+
+
 def client_config():
     path = os.getenv("ATLAS_GOOGLE_CLIENT_FILE") or os.getenv("ATLAS_GMAIL_CLIENT_FILE")
     source = Path(path).expanduser() if path else files("atlas").joinpath("gmail-client.json")
+    if not path and not source.is_file():
+        source = Path.home() / ".atlas/google-desktop-client.json"
     try:
         config = json.loads(source.read_text(encoding="utf-8"))
         installed = config["installed"]
-        if not installed["client_id"].endswith(".apps.googleusercontent.com"):
+        if (
+            not installed["client_id"].endswith(".apps.googleusercontent.com")
+            or not isinstance(installed["client_secret"], str)
+            or not installed["client_secret"].strip()
+        ):
             raise ValueError
         return {"installed": {
             "client_id": installed["client_id"],
@@ -41,19 +58,55 @@ def client_config():
             "token_uri": TOKEN,
         }}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        raise MailError("Set ATLAS_GOOGLE_CLIENT_FILE to a Google desktop OAuth client JSON.") from None
+        if path:
+            message = "ATLAS_GOOGLE_CLIENT_FILE must point to a valid Google desktop OAuth client JSON."
+        else:
+            message = (
+                "This Atlas build has no Google OAuth client configured. "
+                "Use a configured release or set ATLAS_GOOGLE_CLIENT_FILE for development."
+            )
+        raise MailError(message) from None
 
 
 def dependencies():
     try:
         import keyring
-        from google.auth.exceptions import RefreshError
+        from google.auth.exceptions import RefreshError, TransportError
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
         from google_auth_oauthlib.flow import InstalledAppFlow
     except ImportError:
-        raise MailError("Install Gmail support with uv sync --extra gmail.") from None
-    return keyring, RefreshError, Request, Credentials, InstalledAppFlow
+        raise MailError("Google support is missing. Run uv sync to install Atlas's dependencies.") from None
+    return keyring, RefreshError, TransportError, Request, Credentials, InstalledAppFlow
+
+
+def protected_keyring(keyring):
+    """Select one OS-backed store without a plaintext fallback."""
+    trusted = {
+        "keyring.backends.SecretService",
+        "keyring.backends.libsecret",
+        "keyring.backends.kwallet",
+        "keyring.backends.macOS",
+        "keyring.backends.Windows",
+    }
+    try:
+        backend = keyring.get_keyring()
+        candidates = (
+            backend.backends
+            if type(backend).__module__ == "keyring.backends.chainer"
+            else [backend]
+        )
+        for candidate in candidates:
+            if type(candidate).__module__ not in trusted:
+                continue
+            if type(candidate).__module__ == "keyring.backends.SecretService":
+                collection = candidate.get_preferred_collection()
+                if collection.collection_path.endswith("/session"):
+                    continue
+            return candidate
+    except (keyring.errors.KeyringError, RuntimeError):
+        pass
+    raise CredentialStoreError(KEYRING_ERROR)
 
 
 def gmail_get(client, credentials, path, **params):
@@ -115,57 +168,77 @@ def review(client, credentials, model):
 class GoogleConnection:
     def __init__(self):
         self.config = client_config()
-        self.keyring, self.refresh_error, self.request, self.credentials, self.flow = dependencies()
+        (
+            self.keyring, self.refresh_error, self.transport_error,
+            self.request, self.credentials, self.flow,
+        ) = dependencies()
         self.client_id = self.config["installed"]["client_id"]
-        self.available = True
+        self.store = protected_keyring(self.keyring)
 
     def load(self):
-        if self.client_id in SESSION_ACCOUNTS:
-            return SESSION_ACCOUNTS[self.client_id]
         try:
-            saved = self.keyring.get_password(SERVICE, self.client_id)
-            if saved:
-                return json.loads(saved)
-            legacy = self.keyring.get_password(LEGACY_SERVICE, self.client_id)
-            if legacy:
-                return {**json.loads(legacy), "scopes": [SCOPE], "legacy": True}
+            for service in (SERVICE, LEGACY_SERVICE):
+                value = self.store.get_password(service, self.client_id)
+                if value is None:
+                    continue
+                account = json.loads(value)
+                if service == LEGACY_SERVICE:
+                    account = {**account, "scopes": [SCOPE], "legacy": True}
+                if (
+                    not isinstance(account["email"], str)
+                    or not isinstance(account["scopes"], list)
+                    or not isinstance(account["credentials"], dict)
+                ):
+                    raise ValueError("Invalid saved account.")
+                return account
         except self.keyring.errors.KeyringError:
-            self.available = False
+            raise CredentialStoreError(KEYRING_ERROR) from None
+        except (ValueError, KeyError, TypeError):
+            raise GoogleConsentRequired("Saved Google connection is invalid. Open /connect to reconnect.") from None
         return None
 
-    def save(self, account, *, legacy=False):
-        if self.available:
+    def check_writable_keyring(self):
+        probe = f"write-check-{uuid4().hex}"
+        try:
+            self.store.set_password(SERVICE, probe, probe)
             try:
-                service = LEGACY_SERVICE if legacy else SERVICE
-                self.keyring.set_password(service, self.client_id, json.dumps(account))
-                SESSION_ACCOUNTS.pop(self.client_id, None)
-                return True
-            except self.keyring.errors.KeyringError:
-                self.available = False
-        SESSION_ACCOUNTS[self.client_id] = account
-        return False
+                if self.store.get_password(SERVICE, probe) != probe:
+                    raise CredentialStoreError(KEYRING_ERROR)
+            finally:
+                self.store.delete_password(SERVICE, probe)
+        except self.keyring.errors.KeyringError:
+            raise CredentialStoreError(KEYRING_ERROR) from None
+
+    def save(self, account):
+        service = LEGACY_SERVICE if account.get("legacy") else SERVICE
+        value = json.dumps(account)
+        try:
+            self.store.set_password(service, self.client_id, value)
+            if self.store.get_password(service, self.client_id) != value:
+                raise CredentialStoreError(KEYRING_ERROR)
+        except self.keyring.errors.KeyringError:
+            raise CredentialStoreError(KEYRING_ERROR) from None
 
     def disconnect(self):
-        SESSION_ACCOUNTS.pop(self.client_id, None)
-        if self.available:
-            try:
-                for service in (SERVICE, LEGACY_SERVICE, "atlas.calendar"):
-                    if self.keyring.get_password(service, self.client_id):
-                        self.keyring.delete_password(service, self.client_id)
-            except self.keyring.errors.KeyringError:
-                self.available = False
-        if not self.available:
-            return "Google session cleared from memory. Unlock the keyring to remove any saved sign-in."
+        try:
+            for service in (SERVICE, LEGACY_SERVICE, "atlas.calendar"):
+                if self.store.get_password(service, self.client_id) is not None:
+                    self.store.delete_password(service, self.client_id)
+        except self.keyring.errors.KeyringError:
+            raise CredentialStoreError(KEYRING_ERROR) from None
         return "Google disconnected."
 
     def connect(self, account):
+        self.check_writable_keyring()
         requested = [SCOPE, CALENDAR_SCOPE, CALENDAR_LIST_SCOPE, TASKS_SCOPE, CONTACTS_SCOPE, "openid", EMAIL_SCOPE]
         flow = self.flow.from_client_config(self.config, requested, autogenerate_code_verifier=True)
+        flow.oauth2session.trust_env = False
+        flow.oauth2session.max_redirects = 0
         options = {"login_hint": account["email"]} if account else {}
         try:
             flow.run_local_server(
                 host="127.0.0.1", port=0, timeout_seconds=180,
-                authorization_prompt_message=None, prompt="consent select_account",
+                authorization_prompt_message=None, prompt="consent select_account", access_type="offline",
                 success_message="Return to Atlas to see your connection status.",
                 **options,
             )
@@ -201,26 +274,60 @@ class GoogleConnection:
             raise MailError("Google could not verify the selected email address.")
         if account and email.casefold() != account["email"].casefold():
             raise MailError("Choose the connected Google account, or disconnect it before switching accounts.")
-        saved = self.save({"email": email, "scopes": scopes, "credentials": json.loads(credentials.to_json())})
-        suffix = "" if saved else " (this Atlas session only)"
-        return google_status_text(email, scopes) + suffix
+        self.save({"email": email, "scopes": scopes, "credentials": json.loads(credentials.to_json())})
+        return google_status_text(email, scopes) + " · Saved on this device"
+
+    def authorized_credentials(self, account):
+        try:
+            credentials = self.credentials.from_authorized_user_info(
+                account["credentials"], account["scopes"],
+            )
+        except ValueError:
+            raise GoogleConsentRequired("Saved Google authorization is invalid. Open /connect to reconnect.") from None
+        if credentials.client_id != self.client_id or credentials.token_uri != TOKEN:
+            raise GoogleConsentRequired("Saved Google authorization belongs to a different client. Open /connect.")
+        if not credentials.refresh_token:
+            raise GoogleConsentRequired("Google did not provide offline access. Open /connect to reconnect.")
+        if not credentials.valid:
+            try:
+                with self.request() as request:
+                    request.session.trust_env = False
+                    request.session.max_redirects = 0
+                    credentials.refresh(request)
+            except self.refresh_error as exc:
+                if exc.retryable:
+                    raise MailError("Google could not refresh the connection. Try again.") from None
+                raise GoogleConsentRequired("Google authorization expired or was revoked. Open /connect to reconnect.") from None
+            except self.transport_error:
+                raise MailError("Could not reach Google to refresh the connection. Try again.") from None
+            account["credentials"] = json.loads(credentials.to_json())
+            self.save(account)
+        return credentials
+
+    def status(self):
+        account = None
+        try:
+            account = self.load()
+            if account is None:
+                return False, "Google · Not connected"
+            self.authorized_credentials(account)
+        except (CredentialStoreError, GoogleConsentRequired) as exc:
+            return account is not None, str(exc)
+        except MailError as exc:
+            if account is not None:
+                return True, google_status_text(account["email"], account["scopes"]) + f" · {exc}"
+            return False, str(exc)
+        return True, google_status_text(account["email"], account["scopes"]) + " · Saved on this device"
 
     def fetch(self, scope, fetch):
         account = self.load()
         accepted = (scope,) if isinstance(scope, str) else scope
         if not account or not set(accepted).intersection(account["scopes"]):
             raise MailError("Open /connect and grant access to this Google service.")
-        credentials = self.credentials.from_authorized_user_info(account["credentials"], account["scopes"])
+        credentials = self.authorized_credentials(account)
         try:
-            if not credentials.valid:
-                credentials.refresh(self.request())
-                account["credentials"] = json.loads(credentials.to_json())
-                if self.client_id not in SESSION_ACCOUNTS:
-                    self.save(account, legacy=account.get("legacy", False))
             with httpx2.Client(timeout=20, trust_env=False, follow_redirects=False) as client:
                 return fetch(client, credentials)
-        except self.refresh_error:
-            raise MailError("Google authorization expired. Open /connect to update access.") from None
         except httpx2.HTTPError as exc:
             raise MailError("Could not reach Google or complete the request.") from exc
 
@@ -240,16 +347,14 @@ def google_status_text(email, scopes):
 
 def google_connection(action):
     connection = GoogleConnection()
-    account = connection.load()
     if action == "status":
-        if not account:
-            return False, "Google · Not connected"
-        label = google_status_text(account["email"], account["scopes"])
-        if connection.client_id in SESSION_ACCOUNTS:
-            label += " (this Atlas session only)"
-        return True, label
+        return connection.status()
     if action == "disconnect":
         return connection.disconnect()
+    try:
+        account = connection.load()
+    except GoogleConsentRequired:
+        account = None
     try:
         return connection.connect(account)
     except httpx2.HTTPError:
