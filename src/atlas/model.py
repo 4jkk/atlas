@@ -1,4 +1,7 @@
 import os
+from urllib.parse import urlsplit
+
+import httpx2
 from collections.abc import Callable
 
 from openai import OpenAI, omit
@@ -14,6 +17,22 @@ def required_env(name: str) -> str:
         raise ValueError(f"Set {name} to use this provider.")
     return value
 
+def validate_endpoint(base_url: str) -> None:
+    parts = urlsplit(base_url)
+    if not parts.hostname or parts.username is not None or parts.password is not None or parts.fragment:
+        raise ValueError("Set a valid model URL without embedded credentials.")
+    if parts.hostname in {"localhost", "127.0.0.1", "::1"}:
+        if parts.scheme in {"http", "https"}:
+            return
+    if parts.scheme != "https":
+        raise ValueError("Remote model endpoints require HTTPS.")
+    if os.getenv("ATLAS_ALLOW_REMOTE_MODEL") != "1":
+        raise ValueError(
+            "Remote model access is disabled. Configure a local llama.cpp endpoint "
+            "or set ATLAS_ALLOW_REMOTE_MODEL=1 for a trusted HTTPS endpoint."
+        )
+
+
 class ChatModel:
     @classmethod
     def from_env(cls):
@@ -22,7 +41,7 @@ class ChatModel:
         )):
             return cls(
                 "compatible", required_env("ATLAS_MODEL"),
-                base_url=required_env("ATLAS_BASE_URL"),
+                base_url=os.getenv("ATLAS_BASE_URL") or "http://127.0.0.1:8080/v1",
                 api_key=os.getenv("ATLAS_API_KEY") or None,
                 provider_name=os.getenv("ATLAS_PROVIDER") or "OpenAI-compatible",
             )
@@ -62,10 +81,12 @@ class ChatModel:
             api_key = required_env("AZURE_OPENAI_API_KEY")
         else:
             raise ValueError(f"Unknown Provider {provider!r}.")
+        validate_endpoint(base_url)
         self.client = OpenAI(
             base_url = base_url,
             api_key = api_key,
             timeout = 120.0,
+            http_client=httpx2.Client(timeout=120.0, trust_env=False, follow_redirects=False),
         )
 
     def reply(

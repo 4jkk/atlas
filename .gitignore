@@ -9,3 +9,7 @@ wheels/
 # Virtual environments
 .venv
 .env
+
+# Maintainer-only OAuth client configuration
+/src/atlas/gmail-client.json
+/config.yaml

@@ -583,8 +583,8 @@ class AtlasApp(App, inherit_bindings=False):
     async def manage_connections(self, transcript: VerticalScroll) -> str:
         try:
             connected, label = await to_thread(google_connection, "status")
-        except MailError:
-            connected, label = False, "Google · Not configured"
+        except MailError as exc:
+            connected, label = False, str(exc)
         choice = AsyncFuture()
         menu = ConnectionMenu(connected, label, choice)
         await transcript.mount(menu)

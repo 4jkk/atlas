@@ -12,18 +12,23 @@ history, and in-chat approval for terminal commands.
 
 ## Getting started
 
-Use any OpenAI-compatible chat-completions endpoint. Set the base URL and
+Use a local or self-hosted OpenAI-compatible chat-completions endpoint. Set the base URL and
 model ID from your service in a `.env` file at the root of the checkout,
 or export the variables in your shell. Leave the key blank for a server
 that accepts unauthenticated requests.
 
 ```dotenv
-ATLAS_BASE_URL=http://localhost:8000/v1
+ATLAS_BASE_URL=http://127.0.0.1:8080/v1
 ATLAS_MODEL=your-model-id
 ATLAS_API_KEY=
 ```
 
 Set `ATLAS_PROVIDER` if you want a custom provider name in the sidebar.
+For llama.cpp, start `llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 8080 --alias your-model-id`.
+Use a tool-calling capable model. Remote inference requires HTTPS and explicit
+`ATLAS_ALLOW_REMOTE_MODEL=1`, including Azure OpenAI. For private VPS inference,
+use an authenticated HTTPS endpoint that you control or an SSH tunnel to a
+loopback endpoint.
 
 With Python 3.10 or newer and `uv` installed, set up the launcher once from
 the Atlas checkout.
@@ -41,17 +46,24 @@ it as conversation context.
 
 ## Gmail review beta
 
-Gmail setup currently uses the Atlas desktop OAuth client JSON and an approved
-Google test account. Keep the JSON outside the checkout. Use an OS credential
-store such as Secret Service on Linux to stay signed in across launches.
-If the store is unavailable, Atlas keeps the sign-in in memory for that
-session and asks you to reconnect after restart.
+Configured Atlas release wheels include the Google desktop OAuth client.
+Launch Atlas and open `/connect` to sign in. Source checkouts can use
+`~/.atlas/google-desktop-client.json` or set `ATLAS_GOOGLE_CLIENT_FILE` for development.
+Maintain the desktop client outside Git. To build a configured release from HEAD:
 
 ```sh
-export ATLAS_GMAIL_ENABLED=1
-export ATLAS_GMAIL_CLIENT_FILE="$HOME/Downloads/your-client-file.json"
-atlas
+python scripts/build-release.py --client-file ~/.atlas/google-desktop-client.json
 ```
+
+The released wheel contains desktop client metadata that recipients can extract.
+User access and refresh tokens are stored in the OS credential store.
+See [privacy and network access](docs/privacy.md).
+
+Atlas requires a writable OS credential store, such as Secret Service on Linux, Keychain on macOS, or Windows Credential Locker. Plaintext and unavailable backends are rejected.
+It checks the store before opening sign-in and saves the refresh token there.
+After restarting, reuse the same Atlas OAuth client and unlock the same
+credential store. The account remains connected until Google access expires
+or is revoked, or you disconnect it.
 
 Run `/connect`, select **Google**, and sign in through your browser. The
 same Google connection supplies Gmail and Calendar, based on the permissions
@@ -72,8 +84,7 @@ Add the `https://www.googleapis.com/auth/calendar.events.readonly` and
 `https://www.googleapis.com/auth/calendar.calendarlist.readonly` scopes to the
 Google app in **Google Auth Platform → Data Access**. Atlas also
 requests your Google email address to verify the connected account. Start
-Atlas with `ATLAS_GMAIL_ENABLED=1` and the existing OAuth client, then open
-`/connect` to sign in or update access. Use `/today` or `/tomorrow`
+Atlas normally, then open `/connect` to sign in or update access. Use `/today` or `/tomorrow`
 for the calendars visible in Google Calendar, and `/review` for both your calendar and inbox.
 
 To include tasks, enable the **Google Tasks API** in the same Cloud project,
@@ -83,8 +94,8 @@ selected day in a separate section.
 
 On Linux, the example user timer prepares a briefing at 8:00 AM local time,
 even when the TUI is closed. Keep your model and Google client settings in the
-checkout's `.env` or set them in `~/.config/atlas/briefing.env`. The timer cannot
-reuse a session-only sign-in, so connect with an unlocked OS keyring.
+checkout's `.env` or set them in `~/.config/atlas/briefing.env`. The timer uses
+the same saved connection and needs access to the unlocked OS keyring.
 
 ```sh
 mkdir -p ~/.config/systemd/user

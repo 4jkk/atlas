@@ -16,7 +16,11 @@ def browser_session(confirm, *, headed=False):
     with sync_playwright() as playwright:
         if not Path(playwright.chromium.executable_path).is_file():
             raise RuntimeError("Install Chromium with uv run --extra browser playwright install chromium.")
-        browser = playwright.chromium.launch(headless=not headed)
+        browser = playwright.chromium.launch(
+            headless=not headed,
+            args=["--disable-background-networking", "--disable-component-update",
+                  "--disable-sync", "--disable-breakpad", "--no-pings"],
+        )
         try:
             context = browser.new_context(
                 accept_downloads=False, service_workers="block",
