@@ -290,7 +290,8 @@ class GoogleConnection:
             raise GoogleConsentRequired("Google did not provide offline access. Open /connect to reconnect.")
         if not credentials.valid:
             try:
-                with self.request() as request:
+                request = self.request()
+                with request.session:
                     request.session.trust_env = False
                     request.session.max_redirects = 0
                     credentials.refresh(request)

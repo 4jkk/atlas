@@ -1,11 +1,14 @@
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import keyring
 from keyring.backends.null import Keyring
 
-from atlas.gmail import CredentialStoreError, protected_keyring
+from google.auth.exceptions import RefreshError, TransportError
+from google.auth.transport.requests import Request
+
+from atlas.gmail import TOKEN, CredentialStoreError, GoogleConnection, protected_keyring
 from atlas.model import ChatModel, validate_endpoint
 
 
@@ -14,6 +17,31 @@ class PrivacyTests(unittest.TestCase):
         with patch.object(keyring, "get_keyring", return_value=Keyring()):
             with self.assertRaises(CredentialStoreError):
                 protected_keyring(keyring)
+
+    def test_expired_google_credentials_refresh_with_protected_transport(self):
+        connection = GoogleConnection.__new__(GoogleConnection)
+        connection.client_id = "test-client"
+        connection.credentials = Mock()
+        connection.request = Request
+        connection.refresh_error = RefreshError
+        connection.transport_error = TransportError
+        connection.save = Mock()
+        credentials = connection.credentials.from_authorized_user_info.return_value
+        credentials.client_id = connection.client_id
+        credentials.token_uri = TOKEN
+        credentials.refresh_token = "test-refresh-token"
+        credentials.valid = False
+        credentials.to_json.return_value = "{}"
+
+        def refresh(request):
+            self.assertFalse(request.session.trust_env)
+            self.assertEqual(request.session.max_redirects, 0)
+
+        credentials.refresh.side_effect = refresh
+        account = {"credentials": {}, "scopes": []}
+        self.assertIs(connection.authorized_credentials(account), credentials)
+        credentials.refresh.assert_called_once()
+        connection.save.assert_called_once_with(account)
 
     def test_local_model_default(self):
         with patch.dict(os.environ, {"ATLAS_MODEL": "test"}, clear=True):
